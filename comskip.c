@@ -22,6 +22,11 @@
 #include <argtable2.h>
 #endif
 #include <pthread.h>
+#if !defined(_WIN32)
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 
 #include <libavformat/avformat.h>
@@ -481,6 +486,10 @@ bool					live_tv = false;
 bool					output_incommercial = false;
 int						incommercial_frames = 1000;
 int						live_tv_retries = 6;
+// Seconds of content between background full-analysis passes in live_tv mode (0 = off).
+// Each pass runs BuildMasterCommList() in a forked copy of the process and writes <base>.master.edl.
+int						live_master_interval = 0;
+long					live_master_last_frame = 0;
 int						dvrms_live_tv_retries = 300;
 int						standoff = 0;
 int						dvrmsstandoff = 120000;
@@ -3416,6 +3425,34 @@ int DetectCommercials(int f, double pts)
     {
         BuildCommListAsYouGo();
     }
+#if !defined(_WIN32)
+    if (live_tv && live_master_interval > 0 && frame_count - live_master_last_frame > live_master_interval * fps)
+    {
+        live_master_last_frame = frame_count;
+        while (waitpid(-1, NULL, WNOHANG) > 0) { }
+        fflush(NULL);
+        if (fork() == 0)
+        {
+            // Child: BuildMasterCommList() reopens every output file from outbasename
+            // (OpenOutputFiles), so give the child its own base name and publish the
+            // finished .edl with an atomic rename. The parent's state is untouched.
+            char tmpname[MAX_PATH + 32];
+            char finalname[MAX_PATH + 32];
+            sprintf(finalname, "%s.master.edl", outbasename);
+            strncat(outbasename, ".master.tmp", MAX_PATH - strlen(outbasename) - 1);
+            sprintf(tmpname, "%s.edl", outbasename);
+            framenum_real = frame_count;
+            framesprocessed = frame_count;
+            output_default = false;
+            output_live = false;
+            output_edl = true;
+            verbose = 0;
+            BuildMasterCommList();
+            rename(tmpname, finalname);
+            _exit(0);
+        }
+    }
+#endif
 
     return 0;
 }
@@ -8639,6 +8676,7 @@ void LoadIniFile()
         if ((tmp = FindNumber(data, "standoff_initial_wait=", (double) standoff_initial_wait)) > -1) standoff_initial_wait = (int) tmp;
 */
         if ((tmp = FindNumber(data, "live_tv_retries=", (double) live_tv_retries)) > -1) live_tv_retries = (int) tmp;
+        if ((tmp = FindNumber(data, "live_master_interval=", (double) live_master_interval)) > -1) live_master_interval = (int) tmp;
 //        if ((tmp = FindNumber(data, "dvrms_live_tv_retries=", (double) dvrms_live_tv_retries)) > -1) dvrms_live_tv_retries = (int) tmp;
 //        if ((tmp = FindNumber(data, "standoff=", (double) standoff)) > -1) standoff = (int) tmp;
 //        if ((tmp = FindNumber(data, "dvrmsstandoff=", (double) dvrmsstandoff)) > -1) dvrmsstandoff = (int) tmp;
