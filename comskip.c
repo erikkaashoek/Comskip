@@ -7687,7 +7687,7 @@ bool OutputBlocks(void)
         }
     }
 
-    if (commercial[commercial_count].end_frame < frame_count-2)
+    if (commercial_count < 0 || commercial[commercial_count].end_frame < frame_count-2)
         OutputCommercialBlock(commercial_count+1, prev, frame_count-2, frame_count-1, true);
 
     if (output_videoredo)
