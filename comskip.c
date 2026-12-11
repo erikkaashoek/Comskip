@@ -22,7 +22,9 @@
 #include <argtable2.h>
 #endif
 #include <pthread.h>
-#if !defined(_WIN32)
+#if defined(__linux__)
+#include <signal.h>
+#include <sys/prctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -490,8 +492,11 @@ int						live_tv_retries = 6;
 // <base>.master.edl from a forked copy of the process; see StartLiveMasterPass().
 int						live_master_interval = 0;
 long					live_master_last_frame = 0;
-#if !defined(_WIN32)
+#if defined(__linux__)
 pid_t					live_master_child = 0;
+// The longest the end-of-recording pass waits for a periodic analysis still running. One
+// takes seconds; one still running after this long is stuck, and is stopped.
+#define LIVE_MASTER_WAIT_SECONDS 300
 #endif
 int						dvrms_live_tv_retries = 300;
 int						standoff = 0;
@@ -938,7 +943,7 @@ int					DetectCommercials(int, double);
 bool				AnalyseFrames(void);
 bool				BuildMasterCommList(void);
 bool				WriteMasterEdl(char *path);
-#if !defined(_WIN32)
+#if defined(__linux__)
 void				StartLiveMasterPass(void);
 void				FinishLiveMasterPass(void);
 #endif
@@ -3437,7 +3442,7 @@ int DetectCommercials(int f, double pts)
     {
         BuildCommListAsYouGo();
     }
-#if !defined(_WIN32)
+#if defined(__linux__)
     if (live_tv && live_master_interval > 0 && frame_count - live_master_last_frame > live_master_interval * fps)
         StartLiveMasterPass();
 #endif
@@ -4658,7 +4663,7 @@ bool BuildMasterCommList(void)
     bool	foundCommercials = false;
     time_t	ltime;
 
-#if !defined(_WIN32)
+#if defined(__linux__)
     FinishLiveMasterPass();
 #endif
     if (!AnalyseFrames())
@@ -4759,17 +4764,23 @@ bool WriteMasterEdl(char *path)
     return(fclose(f) == 0);
 }
 
-#if !defined(_WIN32)
+#if defined(__linux__)
 // live_master_interval: run WriteMasterEdl in a forked copy of the process, so the
 // analysis works on a snapshot of the frame data and the scan carries on with its own,
 // then publish <base>.master.edl by renaming the finished temporary file. The child
 // calls only the analysis and the file calls of WriteMasterEdl and leaves with _exit.
-// One pass at a time: while the previous child runs the interval keeps its turn, so
-// passes publish in order and never share the temporary file.
+// That relies on glibc resetting its malloc and stdio locks in a forked child, since the
+// scan's worker threads and FFmpeg's decoder threads exist at the fork; hence Linux only.
+// The child dies with the parent and publishes nothing once it has gone, so a run that
+// was stopped leaves no periodic result after it. One pass at a time: while the previous
+// child runs the interval keeps its turn, so passes publish in order and never share the
+// temporary file.
 void StartLiveMasterPass(void)
 {
     pid_t	child;
+    pid_t	parent;
     int		status;
+    char	tmpname[MAX_PATH + 32];
 
     if (live_master_child > 0)
     {
@@ -4780,7 +4791,11 @@ void StartLiveMasterPass(void)
             Debug(1, "live_master_interval: the analysis at frame %ld failed\n", live_master_last_frame);
         live_master_child = 0;
     }
+    snprintf(tmpname, sizeof(tmpname), "%s.master.tmp.edl", outbasename);
+    if (live_master_last_frame == 0)
+        myremove(tmpname);	// left by a run that was stopped mid-pass
     live_master_last_frame = frame_count;
+    parent = getpid();
     fflush(NULL);	// so an exit() inside the analysis cannot write the parent's buffered output twice
     child = fork();
     if (child < 0)
@@ -4790,14 +4805,15 @@ void StartLiveMasterPass(void)
     }
     if (child == 0)
     {
-        char	tmpname[MAX_PATH + 32];
         char	finalname[MAX_PATH + 32];
 
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent)
+            _exit(1);	// the parent died before the line above
         verbose = 0;
         output_training = 0;
-        snprintf(tmpname, sizeof(tmpname), "%s.master.tmp.edl", outbasename);
         snprintf(finalname, sizeof(finalname), "%s.master.edl", outbasename);
-        if (WriteMasterEdl(tmpname) && rename(tmpname, finalname) == 0)
+        if (WriteMasterEdl(tmpname) && getppid() == parent && rename(tmpname, finalname) == 0)
             _exit(0);
         myremove(tmpname);
         _exit(1);
@@ -4806,17 +4822,46 @@ void StartLiveMasterPass(void)
 }
 
 // Called before the end-of-recording pass: wait for a periodic pass still running, so
-// it cannot publish <base>.master.edl after the final result, or after this process.
+// it cannot publish <base>.master.edl after the final result, or after this process. One
+// still running after LIVE_MASTER_WAIT_SECONDS is stuck and is stopped, rather than hold
+// up the final result.
 void FinishLiveMasterPass(void)
 {
+    pid_t	done;
+    int		status = 0;
+    int		waited;
+    char	tmpname[MAX_PATH + 32];
+
     if (live_master_child <= 0)
         return;
-    if (waitpid(live_master_child, NULL, WNOHANG) == 0)
+    done = waitpid(live_master_child, &status, WNOHANG);
+    if (done == 0)
     {
         Debug(1, "Waiting for the periodic analysis to finish\n");
-        while (waitpid(live_master_child, NULL, 0) < 0 && errno == EINTR)
-            ;
+        for (waited = 0; waited < LIVE_MASTER_WAIT_SECONDS * 10; waited++)
+        {
+            Sleep(100L);
+            done = waitpid(live_master_child, &status, WNOHANG);
+            if (done < 0 && errno == EINTR)
+                done = 0;
+            else if (done != 0)
+                break;
+        }
+        if (done == 0)
+        {
+            Debug(0, "live_master_interval: the analysis at frame %ld was still running after %d seconds and was stopped\n",
+                  live_master_last_frame, LIVE_MASTER_WAIT_SECONDS);
+            kill(live_master_child, SIGKILL);
+            while (waitpid(live_master_child, NULL, 0) < 0 && errno == EINTR)
+                ;
+            snprintf(tmpname, sizeof(tmpname), "%s.master.tmp.edl", outbasename);
+            myremove(tmpname);
+            live_master_child = 0;
+            return;
+        }
     }
+    if (done == live_master_child && !(WIFEXITED(status) && WEXITSTATUS(status) == 0))
+        Debug(1, "live_master_interval: the analysis at frame %ld failed\n", live_master_last_frame);
     live_master_child = 0;
 }
 #endif
@@ -8801,11 +8846,12 @@ void LoadIniFile()
 */
         if ((tmp = FindNumber(data, "live_tv_retries=", (double) live_tv_retries)) > -1) live_tv_retries = (int) tmp;
         if ((tmp = FindNumber(data, "live_master_interval=", (double) live_master_interval)) > -1) live_master_interval = (int) tmp;
-#if defined(_WIN32)
+#if !defined(__linux__)
         if (live_master_interval > 0)
         {
-            // The periodic analysis runs in a forked copy of the process.
-            Debug(0, "live_master_interval is not supported on Windows and is ignored\n");
+            // The periodic analysis runs in a forked copy of the process, which is safe only
+            // where it has been checked to be (see StartLiveMasterPass).
+            Debug(0, "live_master_interval is supported on Linux only and is ignored\n");
             live_master_interval = 0;
         }
 #endif
